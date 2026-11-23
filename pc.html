@@ -521,8 +521,8 @@ const INV_ALERT_DAYS=60;   // これを超えたら赤
 const INV_RECENT_DAYS=7;   // この日数以内に記録があれば「ダブりでは？」と確認する
 const INV_IMPORT_GROUP='輸入品';
 const INV_UNASSIGNED='未割当';
-/* ハンパ品：商品名に「ハンパ」「ﾊﾝﾊﾟ」を含む小分け品。最低在庫数が0でも山科倉庫では棚卸しする */
-const INV_HANPA_GROUP='⑥ ハンパ品';
+/* ハンパ品：商品名に「ハンパ」「ﾊﾝﾊﾟ」を含む小分け品。最低在庫数が0でも山科倉庫では棚卸しする。
+   グループは新品と同じ（カテゴリで決まる）ので、同じ場所にある新品とハンパを一緒に数えられる */
 const INV_HANPA_WAREHOUSE='山科倉庫';
 function isHanpa(p){return /ハンパ|ﾊﾝﾊﾟ/.test(String(p&&p['商品名']||''));}
 /* GASのシートが読めないときの仮の分け方（GAS側の初期値と同じ） */
@@ -536,10 +536,10 @@ const INV_DEFAULT_GROUPS=[
   ['Flex Metal Base','④ シリコン・ツール類'],['Flex Metal Liquid','④ シリコン・ツール類'],
   ['離型剤','④ シリコン・ツール類'],['シリコン','④ シリコン・ツール類'],
   ['その他造形資材','④ シリコン・ツール類'],['ツール','④ シリコン・ツール類'],['洗浄剤','④ シリコン・ツール類'],
-  ['ポリエステル樹脂','⑤ 樹脂・溶剤・梱包資材'],['ポリエステル樹脂硬化剤・添加剤','⑤ 樹脂・溶剤・梱包資材'],
-  ['エポキシ','⑤ 樹脂・溶剤・梱包資材'],['ウレタン','⑤ 樹脂・溶剤・梱包資材'],['塗料','⑤ 樹脂・溶剤・梱包資材'],
-  ['溶剤','⑤ 樹脂・溶剤・梱包資材'],['段ボール','⑤ 樹脂・溶剤・梱包資材'],['ビニール袋','⑤ 樹脂・溶剤・梱包資材'],
-  ['容器','⑤ 樹脂・溶剤・梱包資材'],['IBC','⑤ 樹脂・溶剤・梱包資材'],['備品','⑤ 樹脂・溶剤・梱包資材']
+  ['ポリエステル樹脂','⑤ 樹脂・溶剤・塗料'],['ポリエステル樹脂硬化剤・添加剤','⑤ 樹脂・溶剤・塗料'],
+  ['エポキシ','⑤ 樹脂・溶剤・塗料'],['ウレタン','⑤ 樹脂・溶剤・塗料'],['塗料','⑤ 樹脂・溶剤・塗料'],
+  ['溶剤','⑤ 樹脂・溶剤・塗料'],['段ボール','⑥ 梱包資材'],['ビニール袋','⑥ 梱包資材'],
+  ['容器','⑥ 梱包資材'],['IBC','⑥ 梱包資材'],['備品','⑥ 梱包資材']
 ].map(function(r){return {'カテゴリ':r[0],'グループ':r[1]};});
 let invGroupMap=INV_DEFAULT_GROUPS.slice();
 let invRecords=[];
@@ -1683,7 +1683,6 @@ async function loadInvStatus(){
 }
 function invGroupNameOf(p){
   if(p['商品区分']==='輸入品')return INV_IMPORT_GROUP;
-  if(isHanpa(p))return INV_HANPA_GROUP;
   const cat=p['カテゴリ']||'';
   const g=invGroupMap.find(function(r){return r['カテゴリ']===cat;});
   return g?g['グループ']:INV_UNASSIGNED;
@@ -1714,7 +1713,6 @@ function invGroupList(wName){
   });
   const order=[INV_IMPORT_GROUP];
   invGroupMap.forEach(function(r){if(order.indexOf(r['グループ'])===-1)order.push(r['グループ']);});
-  if(order.indexOf(INV_HANPA_GROUP)===-1)order.push(INV_HANPA_GROUP);
   order.push(INV_UNASSIGNED);
   return order.filter(function(g){return cnt[g];}).map(function(g){return {name:g,count:cnt[g]};});
 }
