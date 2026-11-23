@@ -521,6 +521,10 @@ const INV_ALERT_DAYS=60;   // これを超えたら赤
 const INV_RECENT_DAYS=7;   // この日数以内に記録があれば「ダブりでは？」と確認する
 const INV_IMPORT_GROUP='輸入品';
 const INV_UNASSIGNED='未割当';
+/* ハンパ品：商品名に「ハンパ」「ﾊﾝﾊﾟ」を含む小分け品。最低在庫数が0でも山科倉庫では棚卸しする */
+const INV_HANPA_GROUP='⑥ ハンパ品';
+const INV_HANPA_WAREHOUSE='山科倉庫';
+function isHanpa(p){return /ハンパ|ﾊﾝﾊﾟ/.test(String(p&&p['商品名']||''));}
 /* GASのシートが読めないときの仮の分け方（GAS側の初期値と同じ） */
 const INV_DEFAULT_GROUPS=[
   ['AC100','① AC系・ADDITIVE'],['AC200','① AC系・ADDITIVE'],['AC730 BASE','① AC系・ADDITIVE'],
@@ -1679,6 +1683,7 @@ async function loadInvStatus(){
 }
 function invGroupNameOf(p){
   if(p['商品区分']==='輸入品')return INV_IMPORT_GROUP;
+  if(isHanpa(p))return INV_HANPA_GROUP;
   const cat=p['カテゴリ']||'';
   const g=invGroupMap.find(function(r){return r['カテゴリ']===cat;});
   return g?g['グループ']:INV_UNASSIGNED;
@@ -1690,7 +1695,7 @@ function invMembers(wName){
     if(p['商品区分']==='小分け品'){
       if(wName==='創造社倉庫')return false;
       const ms=msOf(p['SKU_ID'],wName);
-      if((ms?parseFloat(ms['最低在庫数'])||0:0)===0)return false;
+      if((ms?parseFloat(ms['最低在庫数'])||0:0)===0&&!(isHanpa(p)&&wName===INV_HANPA_WAREHOUSE))return false;
     }
     return true;
   });
@@ -1709,6 +1714,7 @@ function invGroupList(wName){
   });
   const order=[INV_IMPORT_GROUP];
   invGroupMap.forEach(function(r){if(order.indexOf(r['グループ'])===-1)order.push(r['グループ']);});
+  if(order.indexOf(INV_HANPA_GROUP)===-1)order.push(INV_HANPA_GROUP);
   order.push(INV_UNASSIGNED);
   return order.filter(function(g){return cnt[g];}).map(function(g){return {name:g,count:cnt[g]};});
 }
@@ -1863,7 +1869,7 @@ function printInvSheet(){
     if(gSet&&!gSet[p['SKU_ID']]) return;
     if(tFilter==='other'&&p['商品区分']==='輸入品') return;
     var ms=minStockData.find(function(r){return r['SKU_ID']===p['SKU_ID']&&r['倉庫名']===wName;});
-    if((ms?parseFloat(ms['最低在庫数'])||0:0)===0&&p['商品区分']==='小分け品') return;
+    if((ms?parseFloat(ms['最低在庫数'])||0:0)===0&&p['商品区分']==='小分け品'&&!(isHanpa(p)&&wName===INV_HANPA_WAREHOUSE)) return;
     var cat=p['カテゴリ']||'未分類';
     if(!grouped[cat]) grouped[cat]=[];
     var si=summary.find(function(s){return s['SKU_ID']===p['SKU_ID'];});
