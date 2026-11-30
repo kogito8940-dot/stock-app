@@ -1497,28 +1497,49 @@ function orderPrintText(d){
    記録ボタンを押した時点で画面を進め、GASへの送信は裏で行う。
    未送信の記録はlocalStorageに保存するので、アプリを閉じても消えない。
    ============================================================ */
-var sendQueue=[],sendBusy=false,sendRetry=null;
+var sendQueue=[],sendBusy=false,sendRetry=null,sendFailCount=0;
+/* 1件の送信を待つ上限。これを超えたら打ち切って再送する（GASは送信IDで二重登録を防ぐ） */
+var SEND_TIMEOUT_MS=30000;
 
 /** このブロック専用の数値変換（既存のnum2に依存しない） */
 function qnum(v){var n=parseFloat(v);return isNaN(n)?0:Math.round(n*100)/100;}
 var QUEUE_KEY='log_queue_v1';
 
+/*
+  キューの正本はlocalStorage。
+  タブが複数開いていても互いの記録を上書きで消さないよう、
+  変更のたびに「読み直す→変更→書く」を行う。
+*/
 function saveQueue(){
   try{localStorage.setItem(QUEUE_KEY,JSON.stringify(sendQueue));}catch(e){}
 }
 function loadQueue(){
   try{
     var raw=localStorage.getItem(QUEUE_KEY);
-    sendQueue=raw?JSON.parse(raw):[];
-    if(!Array.isArray(sendQueue))sendQueue=[];
-  }catch(e){sendQueue=[];}
+    var q=raw?JSON.parse(raw):[];
+    if(!Array.isArray(q))q=[];
+    var fixed=false;
+    q.forEach(function(x){if(x&&!x['送信ID']){x['送信ID']=newSendId();fixed=true;}});
+    sendQueue=q;
+    if(fixed)saveQueue();
+  }catch(e){/* localStorageが使えない端末では手元の配列をそのまま使う */}
+}
+function removeFromQueue(id){
+  loadQueue();
+  sendQueue=sendQueue.filter(function(x){return x['送信ID']!==id;});
+  saveQueue();
+}
+function markQueueError(id,msg){
+  loadQueue();
+  sendQueue.forEach(function(x){if(x['送信ID']===id){x._err=true;x._msg=msg||'';}});
+  saveQueue();
 }
 
 function updateQueueBadge(){
   var el=document.getElementById('queue-badge');
   if(!el)return;
   if(sendQueue.length===0){el.style.display='none';return;}
-  var failed=sendQueue[0]&&sendQueue[0]._err;
+  var failed=sendQueue.some(function(x){return x&&x._err;});
   el.style.display='flex';
   el.style.background=failed?'var(--danger)':'var(--text2)';
   el.innerHTML='<span>'+(failed?'送信できません ':'送信中 ')+sendQueue.length+'件</span>'
@@ -1529,47 +1550,118 @@ function newSendId(){
   try{if(window.crypto&&crypto.randomUUID)return crypto.randomUUID();}catch(e){}
   return Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,10)+Math.random().toString(36).slice(2,10);
 }
+function queueBody(item){
+  var body={};
+  for(var k in item){if(k.charAt(0)!=='_')body[k]=item[k];}
+  return body;
+}
 function enqueueLog(payload){
   // 二重登録防止：記録ごとに一意の送信IDを付ける（再送しても同じID）
   if(!payload['送信ID'])payload['送信ID']=newSendId();
+  payload._t=Date.now();
+  loadQueue();
   sendQueue.push(payload);
   saveQueue();
   updateQueueBadge();
   pumpQueue();
 }
 
+/** タイムアウト付きPOST。スマホが送信中にスリープしても固まらないようにする */
+function postWithTimeout(body){
+  var ctrl=null,timer=null;
+  try{if(window.AbortController)ctrl=new AbortController();}catch(e){}
+  var req=fetch(API,{method:'POST',body:JSON.stringify(body),signal:ctrl?ctrl.signal:undefined})
+    .then(function(r){return r.json();});
+  var to=new Promise(function(_,reject){
+    timer=setTimeout(function(){
+      try{if(ctrl)ctrl.abort();}catch(e){}
+      reject(new Error('timeout'));
+    },SEND_TIMEOUT_MS);
+  });
+  return Promise.race([req,to]).then(
+    function(v){clearTimeout(timer);return v;},
+    function(e){clearTimeout(timer);throw e;}
+  );
+}
+
+function scheduleRetry(){
+  clearTimeout(sendRetry);
+  // 5秒→10秒→…最大60秒の間隔で自動再試行
+  var wait=Math.min(60000,5000*Math.max(1,sendFailCount));
+  sendRetry=setTimeout(pumpQueue,wait);
+}
+
 async function pumpQueue(){
-  if(sendBusy||sendQueue.length===0)return;
+  if(sendBusy)return;
+  loadQueue();
+  updateQueueBadge();
+  if(sendQueue.length===0)return;
   sendBusy=true;
   clearTimeout(sendRetry);
-  while(sendQueue.length>0){
-    var item=sendQueue[0];
-    var body={};
-    for(var k in item){if(k.charAt(0)!=='_')body[k]=item[k];}
-    try{
-      var res=await fetch(API,{method:'POST',body:JSON.stringify(body)});
-      var json=await res.json();
-      if(json&&json.success===false)throw new Error(json.message||'サーバーエラー');
-      sendQueue.shift();
-      saveQueue();
+  var tried={},rejected=false;
+  try{
+    while(true){
+      loadQueue();
+      var item=null;
+      for(var i=0;i<sendQueue.length;i++){
+        if(!tried[sendQueue[i]['送信ID']]){item=sendQueue[i];break;}
+      }
+      if(!item)break;
+      var id=item['送信ID'];
+      tried[id]=true;
+      var json;
+      try{
+        json=await postWithTimeout(queueBody(item));
+      }catch(e){
+        // 通信エラー・タイムアウト：電波が無い可能性が高いので、ここで止めて後で再試行
+        markQueueError(id,'通信エラー');
+        sendFailCount++;
+        scheduleRetry();
+        return;
+      }
+      if(json&&json.success===false){
+        // サーバーが受け付けなかった記録：これに後ろの記録が詰まらないよう、次へ進む
+        markQueueError(id,json.message||'サーバーエラー');
+        rejected=true;
+        continue;
+      }
+      removeFromQueue(id);
+      sendFailCount=0;
       updateQueueBadge();
-    }catch(e){
-      item._err=true;
-      updateQueueBadge();
-      sendBusy=false;
-      // 15秒後に自動で再試行する
-      sendRetry=setTimeout(pumpQueue,15000);
-      return;
     }
+    if(rejected){sendFailCount++;scheduleRetry();}
+  }finally{
+    sendBusy=false;
+    loadQueue();
+    updateQueueBadge();
   }
-  sendBusy=false;
-  updateQueueBadge();
 }
 
 function retryQueue(){
-  sendQueue.forEach(function(x){delete x._err;});
+  loadQueue();
+  sendQueue.forEach(function(x){delete x._err;delete x._msg;});
+  saveQueue();
+  sendFailCount=0;
   updateQueueBadge();
   pumpQueue();
+}
+
+/*
+  画面を閉じる・アプリを切り替える瞬間に、未送信分をsendBeaconで送っておく。
+  sendBeaconはページが閉じられても端末が送信を続けてくれる。
+  返事は受け取れないのでキューからは消さず、次に開いたとき通常送信で確認する
+  （GAS側の送信IDチェックにより二重登録にはならない）。
+*/
+var lastBeaconAt=0;
+function beaconQueue(){
+  if(!navigator.sendBeacon)return;
+  var now=Date.now();
+  if(now-lastBeaconAt<3000)return; // visibilitychangeとpagehideが続けて来ても1回だけ
+  lastBeaconAt=now;
+  loadQueue();
+  sendQueue.slice(0,30).forEach(function(item){
+    try{navigator.sendBeacon(API,JSON.stringify(queueBody(item)));}catch(e){}
+  });
 }
 
 /** 送信を待たずに手元の在庫数へ反映する */
@@ -1604,6 +1696,24 @@ window.addEventListener('load',function(){
 window.addEventListener('beforeunload',function(e){
   if(sendQueue.length>0){e.preventDefault();e.returnValue='';}
 });
+/* 画面に戻ってきた・電波が戻った・ページが復元されたら、すぐ送信を再開する */
+document.addEventListener('visibilitychange',function(){
+  if(document.visibilityState==='hidden'){beaconQueue();return;}
+  lastBeaconAt=0;
+  sendFailCount=0;
+  pumpQueue();
+});
+window.addEventListener('pagehide',beaconQueue);
+window.addEventListener('pageshow',function(){pumpQueue();});
+window.addEventListener('online',function(){sendFailCount=0;pumpQueue();});
+/* 別のタブでキューが変わったらバッジを合わせる */
+window.addEventListener('storage',function(e){
+  if(e.key===QUEUE_KEY){loadQueue();updateQueueBadge();}
+});
+/* 念のため1分ごとに残りがないか確認（タイマーが止められる端末対策） */
+setInterval(function(){
+  if(document.visibilityState!=='hidden'&&!sendBusy){loadQueue();if(sendQueue.length)pumpQueue();}
+},60000);
 
 /* ============================================================
    バーコードから商品を引く
@@ -1823,7 +1933,8 @@ async function recordInventory(){
   if(diff===0){showToast('差分がないため記録不要です');return;}
   var btn=document.getElementById('inv-record-btn');btn.disabled=true;btn.textContent='記録中...';
   try{
-    await fetch(API,{method:'POST',body:JSON.stringify({action:'addLog',操作種別:'棚卸し修正',SKU_ID:currentInvProduct['SKU_ID'],倉庫:session.warehouse,移動先倉庫:'',数量変動:diff,単位:currentInvProduct['単位'],担当者:session.staff,備考:'棚卸し（実数:'+actual+' システム:'+system+'）'})});
+    var invRes=await postWithTimeout({action:'addLog',操作種別:'棚卸し修正',SKU_ID:currentInvProduct['SKU_ID'],倉庫:session.warehouse,移動先倉庫:'',数量変動:diff,単位:currentInvProduct['単位'],担当者:session.staff,備考:'棚卸し（実数:'+actual+' システム:'+system+'）',送信ID:newSendId()});
+    if(!invRes||invRes.success===false)throw new Error((invRes&&invRes.message)||'サーバーエラー');
     showToast('✅ 棚卸し修正を記録しました');
     invRecordedSizes.push(currentInvProduct['SKU_ID']);
     var s=inventoryStock.find(function(r){return r.SKU_ID===currentInvProduct['SKU_ID'];});
